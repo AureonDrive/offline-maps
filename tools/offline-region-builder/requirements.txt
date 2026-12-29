@@ -1,1 +1,4 @@
+# Optional: required ONLY to compile binary `.osm.pbf` extracts from Geofabrik.
+# `.osm` XML parsing, `.aroute` verification, catalog.json generation and unittest
+# run strictly on the Python 3 standard library with zero external packages.
 osmium>=3.6.0

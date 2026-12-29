@@ -1,0 +1,141 @@
+# Copy this template to `.github/workflows/build-offline-maps.yml` to automate
+# building and publishing Aureon Drive offline regional packs (`.pmtiles` + `.aroute` + `catalog.json`).
+name: Build Offline Regional Maps
+
+on:
+  workflow_dispatch:
+    inputs:
+      region_filter:
+        description: "Region filter: 'all' (enabled=true) or comma-separated IDs (e.g. cl-araucania,cl-biobio)"
+        required: true
+        default: "cl-araucania"
+      pmtiles_source:
+        description: "Source planet/country .pmtiles URL or local path for `pmtiles extract`"
+        required: true
+      publish_target:
+        description: "Publishing destination"
+        required: true
+        type: choice
+        options:
+          - github-releases
+          - cloudflare-r2
+        default: github-releases
+      release_tag:
+        description: "GitHub Release tag (used when publish_target=github-releases)"
+        required: false
+        default: "offline-maps-v1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pyosmium
+        run: pip install -r tools/offline-region-builder/requirements.txt
+
+      - name: Install official pmtiles CLI
+        run: |
+          PMTILES_VER="1.22.1"
+          curl -sSL "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES_VER}/go-pmtiles_${PMTILES_VER}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin pmtiles
+          chmod +x /usr/local/bin/pmtiles
+          pmtiles version
+
+      - name: Build selected regions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGION_FILTER: ${{ inputs.region_filter }}
+          PMTILES_SOURCE: ${{ inputs.pmtiles_source }}
+          PUBLISH_TARGET: ${{ inputs.publish_target }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/aureon-offline-dist"
+          OSM_CACHE="${RUNNER_TEMP}/osm-cache"
+          mkdir -p "${OUT_DIR}" "${OSM_CACHE}"
+
+          if [ "${PUBLISH_TARGET}" = "cloudflare-r2" ]; then
+            export BASE_URL="${R2_PUBLIC_BASE_URL%/}"
+          else
+            export BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+            gh release download "${RELEASE_TAG}" -p catalog.json -D "${OUT_DIR}" --clobber 2>/dev/null || true
+          fi
+
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, urllib.request
+          from pathlib import Path
+
+          cfg = json.loads(Path("tools/offline-region-builder/regions_config.json").read_text(encoding="utf-8"))
+          flt = os.environ["REGION_FILTER"].strip()
+          if flt == "all":
+              selected = [r for r in cfg["regions"] if r.get("enabled", False)]
+          else:
+              wanted = {x.strip() for x in flt.split(",") if x.strip()}
+              selected = [r for r in cfg["regions"] if r["id"] in wanted]
+
+          if not selected:
+              raise SystemExit("No matching regions selected")
+
+          osm_cache = Path(os.environ["RUNNER_TEMP"]) / "osm-cache"
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "aureon-offline-dist"
+          base_url = os.environ["BASE_URL"] if "BASE_URL" in os.environ else (
+              os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
+              if os.environ["PUBLISH_TARGET"] == "cloudflare-r2"
+              else f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{os.environ['RELEASE_TAG']}"
+          )
+
+          downloaded = {}
+          for reg in selected:
+              url = reg["osmSourceUrl"]
+              if url not in downloaded:
+                  fname = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12] + ".osm.pbf"
+                  dest = osm_cache / fname
+                  print(f"Downloading OSM source: {url}")
+                  urllib.request.urlretrieve(url, dest)
+                  downloaded[url] = dest
+
+              cmd = [
+                  "python3",
+                  "tools/offline-region-builder/build_region_pack.py",
+                  "--region", reg["id"],
+                  "--out-dir", str(out_dir),
+                  "--base-url", base_url,
+                  "--pmtiles-source", os.environ["PMTILES_SOURCE"],
+                  "--osm-input", str(downloaded[url]),
+                  "--merge-existing-catalog",
+              ]
+              subprocess.run(cmd, check=True)
+          PY
+
+      - name: Publish to GitHub Releases
+        if: inputs.publish_target == 'github-releases'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/aureon-offline-dist"
+          gh release view "${RELEASE_TAG}" >/dev/null 2>&1 || \
+            gh release create "${RELEASE_TAG}" --title "Aureon Drive Offline Maps (${RELEASE_TAG})" --notes "Automated offline .pmtiles + .aroute v1 packs."
+          gh release upload "${RELEASE_TAG}" "${OUT_DIR}"/* --clobber
+
+      - name: Publish to Cloudflare R2
+        if: inputs.publish_target == 'cloudflare-r2'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/aureon-offline-dist"
+          aws s3 sync "${OUT_DIR}" "s3://${R2_BUCKET}/" --endpoint-url "${R2_ENDPOINT}"
