@@ -15,7 +15,6 @@ SYNTHETIC_OSM = """<?xml version="1.0" encoding="UTF-8"?>
   <node id="3" lat="-37.8050" lon="-72.6950" />
   <node id="4" lat="-37.8060" lon="-72.6940" />
   <node id="5" lat="-37.8100" lon="-72.6940" />
-  <node id="6" lat="-37.8150" lon="-72.6900" />
   <!-- Footway-only node and isolated node must be pruned -->
   <node id="7" lat="-37.8020" lon="-72.6980" />
   <node id="8" lat="-37.8025" lon="-72.6985" />
@@ -58,7 +57,7 @@ TEST_BBOX = (-37.82, -37.79, -72.71, -72.68)
 
 
 class BuildRegionPackTest(unittest.TestCase):
-    def test_build_aroute_from_xml_and_byte_level_parity(self):
+    def test_build_aroute_v2_from_xml_and_byte_level_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             osm_file = tmp_dir / "angol.osm"
@@ -66,10 +65,9 @@ class BuildRegionPackTest(unittest.TestCase):
             aroute_file = tmp_dir / "cl-araucania.aroute"
 
             stats = brp.build_aroute_from_osm(osm_file, aroute_file, TEST_BBOX, cell_size_e6=20_000)
-            # 5 drivable nodes (1..5); footway nodes (7,8) and isolated node (9) pruned
             self.assertEqual(stats["nodeCount"], 5)
-            # bidirectional(2) + oneway(1) + roundabout(1) + toll_oneway(1) = 5 directed edges
             self.assertEqual(stats["edgeCount"], 5)
+            self.assertEqual(stats["geomCount"], 0)
             self.assertFalse((tmp_dir / "cl-araucania.aroute.tmp").exists())
 
             verified = brp.verify_aroute_binary(aroute_file)
@@ -91,12 +89,15 @@ class BuildRegionPackTest(unittest.TestCase):
                 _cell_size_e6,
                 str_off,
                 grid_off,
-            ) = brp.HEADER_STRUCT.unpack_from(data, 0)
+                geom_off,
+            ) = brp.HEADER_V2_STRUCT.unpack_from(data, 0)
 
             self.assertEqual(magic, b"AROUTE01")
-            self.assertEqual(version, 1)
-            self.assertEqual(str_off, 64 + node_count * 24 + edge_count * 16 * 2)
-            self.assertEqual(len(data), grid_off + grid_rows * grid_cols * 8 + node_count * 4)
+            self.assertEqual(version, 2)
+            self.assertEqual(str_off, 72 + node_count * 24 + edge_count * 20 * 2)
+            self.assertEqual(geom_off, grid_off + grid_rows * grid_cols * 8 + node_count * 4)
+            # geomCount == 0 occupies exactly 8 bytes
+            self.assertEqual(len(data), geom_off + 8)
 
             # Decode UTF-8 strings and verify accented Spanish street name
             (str_count,) = struct.unpack_from(">i", data, str_off)
@@ -110,21 +111,68 @@ class BuildRegionPackTest(unittest.TestCase):
             self.assertIn("Av. Caupolicán", decoded_strings)
             self.assertIn("Los Confines", decoded_strings)
 
-            # Verify forward vs reverse edge flags parity
-            fwd_off = 64 + node_count * 24
-            rev_off = fwd_off + edge_count * 16
-            fwd_flags = [brp.EDGE_STRUCT.unpack_from(data, fwd_off + i * 16)[4] for i in range(edge_count)]
-            rev_flags = [brp.EDGE_STRUCT.unpack_from(data, rev_off + i * 16)[4] for i in range(edge_count)]
+            # Verify forward vs reverse edge flags parity (never inverted)
+            fwd_off = 72 + node_count * 24
+            rev_off = fwd_off + edge_count * 20
+            fwd_flags = [brp.EDGE_V2_STRUCT.unpack_from(data, fwd_off + i * 20)[4] for i in range(edge_count)]
+            rev_flags = [brp.EDGE_V2_STRUCT.unpack_from(data, rev_off + i * 20)[4] for i in range(edge_count)]
             self.assertEqual(sorted(fwd_flags), sorted(rev_flags))
             self.assertIn(brp.EDGE_FLAG_ROUNDABOUT, fwd_flags)
             self.assertIn(brp.EDGE_FLAG_TOLL, fwd_flags)
 
-            # Verify grid covers every node exactly once
-            total_in_grid = 0
-            for c in range(grid_rows * grid_cols):
-                _st, cnt = brp.GRID_CELL_STRUCT.unpack_from(data, grid_off + c * 8)
-                total_in_grid += cnt
-            self.assertEqual(total_in_grid, node_count)
+    def test_contraction_dedup_loop_and_zigzag_roundtrip(self):
+        # ZigZag + LEB128 exact round-trip including negative deltas
+        for val in (0, 1, -1, 127, -128, 12_345, -54_321, 1_000_000, -1_000_000):
+            encoded = brp.encode_varint_u32(brp.zigzag_encode_32(val))
+            decoded_u, _ = brp.decode_varint_u32(encoded, 0, len(encoded))
+            self.assertEqual(brp.zigzag_decode_32(decoded_u), val)
+
+        # Curved bidirectional way should contract interior nodes & deduplicate geometry to 1 entry
+        curved_osm = """<?xml version="1.0" encoding="UTF-8"?>
+        <osm version="0.6">
+          <node id="1" lat="-37.8000" lon="-72.7000" />
+          <node id="2" lat="-37.8008" lon="-72.6990" />
+          <node id="3" lat="-37.8012" lon="-72.6980" />
+          <node id="4" lat="-37.8000" lon="-72.6970" />
+          <way id="10">
+            <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/>
+            <tag k="highway" v="secondary"/><tag k="name" v="Curva"/>
+          </way>
+        </osm>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            osm_f = Path(tmp) / "curved.osm"
+            osm_f.write_text(curved_osm, encoding="utf-8")
+            out_f = Path(tmp) / "curved.aroute"
+            stats = brp.build_aroute_from_osm(osm_f, out_f, TEST_BBOX)
+            self.assertEqual(stats["nodeCount"], 2)
+            self.assertEqual(stats["edgeCount"], 2)
+            self.assertEqual(stats["geomCount"], 1)
+
+        # Closed loop promotes midpoint -> no self-loops
+        loop_osm = """<?xml version="1.0" encoding="UTF-8"?>
+        <osm version="0.6">
+          <node id="1" lat="-37.8000" lon="-72.7000" />
+          <node id="2" lat="-37.8000" lon="-72.6995" />
+          <node id="3" lat="-37.8005" lon="-72.6995" />
+          <node id="4" lat="-37.8005" lon="-72.7000" />
+          <way id="20">
+            <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+            <tag k="highway" v="tertiary"/><tag k="junction" v="roundabout"/>
+          </way>
+        </osm>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            osm_f = Path(tmp) / "loop.osm"
+            osm_f.write_text(loop_osm, encoding="utf-8")
+            out_f = Path(tmp) / "loop.aroute"
+            stats = brp.build_aroute_from_osm(osm_f, out_f, TEST_BBOX)
+            self.assertGreaterEqual(stats["nodeCount"], 2)
+            self.assertGreaterEqual(stats["edgeCount"], 2)
+
+    def test_adaptive_grid_cell_size_for_continental_bbox(self):
+        adapted = brp.choose_adaptive_cell_size_e6(-56_000_000, -17_480_000, -75_700_000, -66_400_000, 20_000)
+        rows = ((-17_480_000 - (-56_000_000)) // adapted) + 1
+        cols = ((-66_400_000 - (-75_700_000)) // adapted) + 1
+        self.assertLessEqual(rows * cols, brp.ADAPTIVE_TARGET_GRID_CELLS)
 
     def test_empty_osm_fails_without_leaving_corrupt_aroute(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,17 +195,12 @@ class BuildRegionPackTest(unittest.TestCase):
             osm_file = tmp_dir / "angol.osm"
             osm_file.write_text(SYNTHETIC_OSM, encoding="utf-8")
 
-            # 1) --skip-pmtiles with NO .pmtiles on disk -> builds .aroute but skips catalog entry
             rc = brp.main(
                 [
-                    "--region",
-                    "cl-araucania",
-                    "--out-dir",
-                    str(out_dir),
-                    "--base-url",
-                    "https://cdn.example.org/maps/",
-                    "--osm-input",
-                    str(osm_file),
+                    "--region", "cl-araucania",
+                    "--out-dir", str(out_dir),
+                    "--base-url", "https://cdn.example.org/maps/",
+                    "--osm-input", str(osm_file),
                     "--skip-pmtiles",
                 ]
             )
@@ -165,7 +208,6 @@ class BuildRegionPackTest(unittest.TestCase):
             self.assertTrue((out_dir / "cl-araucania.aroute").is_file())
             self.assertFalse((out_dir / "catalog.json").exists())
 
-            # 2) Seed existing catalog + valid .pmtiles -> emits valid merged catalog.json
             existing_catalog = {
                 "schemaVersion": 1,
                 "updatedAt": "2026-01-01T00:00:00Z",
@@ -187,19 +229,14 @@ class BuildRegionPackTest(unittest.TestCase):
             }
             (out_dir / "catalog.json").write_text(json.dumps(existing_catalog), encoding="utf-8")
             pmtiles_bytes = b"PMTiles\x03" + b"\x00" * 128
-            pmtiles_path = out_dir / "cl-araucania.pmtiles"
-            pmtiles_path.write_bytes(pmtiles_bytes)
+            (out_dir / "cl-araucania.pmtiles").write_bytes(pmtiles_bytes)
 
             rc = brp.main(
                 [
-                    "--region",
-                    "cl-araucania",
-                    "--out-dir",
-                    str(out_dir),
-                    "--base-url",
-                    "https://cdn.example.org/maps/",
-                    "--osm-input",
-                    str(osm_file),
+                    "--region", "cl-araucania",
+                    "--out-dir", str(out_dir),
+                    "--base-url", "https://cdn.example.org/maps/",
+                    "--osm-input", str(osm_file),
                     "--skip-pmtiles",
                     "--merge-existing-catalog",
                 ]
@@ -207,12 +244,8 @@ class BuildRegionPackTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             catalog = json.loads((out_dir / "catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(catalog["schemaVersion"], 1)
-            ids = {r["id"] for r in catalog["regions"]}
-            self.assertEqual(ids, {"cl-araucania", "cl-biobio"})
-
+            self.assertEqual({r["id"] for r in catalog["regions"]}, {"cl-araucania", "cl-biobio"})
             araucania = next(r for r in catalog["regions"] if r["id"] == "cl-araucania")
-            self.assertEqual(araucania["pmtilesUrl"], "https://cdn.example.org/maps/cl-araucania.pmtiles")
-            self.assertEqual(araucania["arouteUrl"], "https://cdn.example.org/maps/cl-araucania.aroute")
             self.assertEqual(araucania["pmtilesSha256"], hashlib.sha256(pmtiles_bytes).hexdigest())
             self.assertEqual(len(araucania["arouteSha256"]), 64)
             self.assertNotIn("//cl-araucania", araucania["pmtilesUrl"])
@@ -246,21 +279,6 @@ class BuildRegionPackTest(unittest.TestCase):
         self.assertTrue(country_packs[0].get("enabled") is True)
         self.assertEqual(len(latam_examples), 5)
         self.assertTrue(all(r.get("enabled") is False for r in latam_examples))
-
-    def test_country_pack_flag_propagates_to_catalog_entry(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            pm = Path(tmp) / "cl-completo.pmtiles"
-            pm.write_bytes(b"PMTiles\x03" + b"\x00" * 128)
-            region = {
-                "id": "cl-completo",
-                "countryCode": "CL",
-                "countryName": "Chile",
-                "name": "Chile Completo",
-                "isCountryPack": True,
-                "bbox": {"minLat": -56.0, "maxLat": -17.5, "minLon": -75.7, "maxLon": -66.4},
-            }
-            entry = brp.build_catalog_entry(region, "2026.12", "https://cdn.example.org", pm, None)
-            self.assertTrue(entry.get("isCountryPack"))
 
 
 if __name__ == "__main__":

@@ -43,6 +43,9 @@ jobs:
       - name: Install pyosmium
         run: pip install -r tools/offline-region-builder/requirements.txt
 
+      - name: Run offline-region-builder unit tests
+        run: python3 -m unittest discover -s tools/offline-region-builder -v
+
       - name: Install official pmtiles CLI
         run: |
           PMTILES_VER="1.22.1"
@@ -125,7 +128,7 @@ jobs:
         run: |
           OUT_DIR="${RUNNER_TEMP}/aureon-offline-dist"
           gh release view "${RELEASE_TAG}" >/dev/null 2>&1 || \
-            gh release create "${RELEASE_TAG}" --title "Aureon Drive Offline Maps (${RELEASE_TAG})" --notes "Automated offline .pmtiles + .aroute v1 packs."
+            gh release create "${RELEASE_TAG}" --title "Aureon Drive Offline Maps (${RELEASE_TAG})" --notes "Automated offline .pmtiles + .aroute v2 packs."
           gh release upload "${RELEASE_TAG}" "${OUT_DIR}"/* --clobber
 
       - name: Publish to Cloudflare R2

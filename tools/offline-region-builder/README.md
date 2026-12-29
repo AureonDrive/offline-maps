@@ -3,7 +3,7 @@
 Herramienta independiente fuera del módulo Android (`tools/offline-region-builder/`) para generar y publicar paquetes regionales compatibles **byte a byte** con el launcher (`personal`):
 
 - `<regionId>.pmtiles`: mapa vectorial 2D liviano (recortado con la CLI oficial `pmtiles extract`).
-- `<regionId>.aroute`: grafo vial binario v1 (`"AROUTE01"`, Big-Endian) para ruteo offline A\* bidireccional.
+- `<regionId>.aroute`: grafo vial binario contraído v2 (`"AROUTE01"`, Big-Endian, tabla de geometría ZigZag/LEB128) para ruteo offline A\* bidireccional.
 - `catalog.json`: índice versionado (`schemaVersion = 1`) con tamaños y hashes `SHA-256`.
 
 ---

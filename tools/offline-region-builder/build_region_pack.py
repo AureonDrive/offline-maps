@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Automated offline regional map pack builder for Aureon Drive (3C-3E3).
+Automated offline regional map pack builder for Aureon Drive (3C-3E3 / .aroute v2).
 
 Produces byte-for-byte compatible artifacts for:
 - `MapLibreOfflineCatalogPolicy.kt` (`catalog.json` schemaVersion = 1)
-- `OfflineArouteFormat.kt` (`.aroute` v1 "AROUTE01" Big-Endian road graph)
+- `OfflineArouteFormat.kt` (`.aroute` v2 "AROUTE01" Big-Endian contracted road graph
+  with shared ZigZag/LEB128 geometry table)
 - MapLibre `.pmtiles` vector archives (via official `pmtiles extract` CLI)
 
 Zero external dependencies are required for `.osm` XML parsing, `.aroute`
@@ -21,43 +22,59 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
-import struct
 
 # ---------------------------------------------------------------------------
-# Exact parity constants from OfflineArouteFormat.kt
+# Exact parity constants from OfflineArouteFormat.kt (v1 read + v2 default write)
 # ---------------------------------------------------------------------------
 AROUTE_MAGIC = b"AROUTE01"
-AROUTE_FORMAT_VERSION = 1
-HEADER_BYTES = 64
+AROUTE_FORMAT_VERSION_V1 = 1
+AROUTE_FORMAT_VERSION_V2 = 2
+AROUTE_FORMAT_VERSION = AROUTE_FORMAT_VERSION_V2
+
+HEADER_BYTES_V1 = 64
+HEADER_BYTES_V2 = 72
 NODE_BYTES = 24
-EDGE_BYTES = 16
+EDGE_BYTES_V1 = 16
+EDGE_BYTES_V2 = 20
 GRID_CELL_BYTES = 8
 
-MAX_AROUTE_FILE_BYTES = 128 * 1024 * 1024
-MAX_NODE_COUNT = 2_500_000
-MAX_EDGE_COUNT = 8_000_000
+MAX_AROUTE_FILE_BYTES = 384 * 1024 * 1024
+MAX_NODE_COUNT = 4_000_000
+MAX_EDGE_COUNT = 10_000_000
 MAX_GRID_CELLS = 4_000_000
+ADAPTIVE_TARGET_GRID_CELLS = 1_000_000
 MAX_STRING_COUNT = 1_000_000
+MAX_GEOM_COUNT = 10_000_000
 
 EDGE_FLAG_ROUNDABOUT = 0x01
 EDGE_FLAG_TOLL = 0x02
+EDGE_FLAG_GEOM_REVERSED = 0x04
 
-HEADER_STRUCT = struct.Struct(">8s10i2q")
+MAX_CONTRACTED_EDGE_METERS = 800.0
+DOUGLAS_PEUCKER_EPSILON_METERS = 2.0
+
+HEADER_V1_STRUCT = struct.Struct(">8s10i2q")
+HEADER_V2_STRUCT = struct.Struct(">8s10i3q")
 NODE_STRUCT = struct.Struct(">iiiiii")
-EDGE_STRUCT = struct.Struct(">iHHBBhi")
+EDGE_V1_STRUCT = struct.Struct(">iHHBBhi")
+EDGE_V2_STRUCT = struct.Struct(">iHHBBhii")
 GRID_CELL_STRUCT = struct.Struct(">ii")
 INT32_STRUCT = struct.Struct(">i")
 UINT16_STRUCT = struct.Struct(">H")
 
-assert HEADER_STRUCT.size == HEADER_BYTES
+assert HEADER_V1_STRUCT.size == HEADER_BYTES_V1
+assert HEADER_V2_STRUCT.size == HEADER_BYTES_V2
 assert NODE_STRUCT.size == NODE_BYTES
-assert EDGE_STRUCT.size == EDGE_BYTES
+assert EDGE_V1_STRUCT.size == EDGE_BYTES_V1
+assert EDGE_V2_STRUCT.size == EDGE_BYTES_V2
 assert GRID_CELL_STRUCT.size == GRID_CELL_BYTES
 
 # ---------------------------------------------------------------------------
@@ -66,12 +83,10 @@ assert GRID_CELL_STRUCT.size == GRID_CELL_BYTES
 CATALOG_SCHEMA_VERSION = 1
 WEBMERCATOR_MAX_LAT = 85.05112878
 SAFE_REGION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 PMTILES_MAGIC = b"PMTiles"
 PMTILES_MIN_HEADER_BYTES = 127
 STREAM_CHUNK_BYTES = 64 * 1024
 
-# Vehicular highway classes -> (roadClass 0..6, default speed km/h)
 HIGHWAY_PROFILE: Dict[str, Tuple[int, float]] = {
     "motorway": (0, 110.0),
     "motorway_link": (0, 60.0),
@@ -103,7 +118,6 @@ NAMED_MAXSPEED_KMH: Dict[str, float] = {
 }
 
 MAXSPEED_NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(km/h|kph|kmh|mph)?\s*$", re.IGNORECASE)
-
 DISALLOWED_ACCESS = {"private", "no"}
 
 
@@ -150,6 +164,103 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
+def _perp_distance_meters(
+    pt: Tuple[float, float],
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+) -> float:
+    lat0 = (a[0] + b[0]) * 0.5
+    cos_lat = max(0.1, math.cos(math.radians(lat0)))
+    ax = (a[1] - pt[1]) * 111_320.0 * cos_lat
+    ay = (a[0] - pt[0]) * 111_320.0
+    bx = (b[1] - pt[1]) * 111_320.0 * cos_lat
+    by = (b[0] - pt[0]) * 111_320.0
+    dx = bx - ax
+    dy = by - ay
+    len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-6:
+        return math.hypot(ax, ay)
+    t = max(0.0, min(1.0, -(ax * dx + ay * dy) / len_sq))
+    return math.hypot(ax + t * dx, ay + t * dy)
+
+
+def simplify_intermediate_dp(
+    start: Tuple[float, float],
+    intermediates: List[Tuple[float, float]],
+    end: Tuple[float, float],
+    epsilon_m: float = DOUGLAS_PEUCKER_EPSILON_METERS,
+) -> List[Tuple[float, float]]:
+    if not intermediates:
+        return []
+    full = [start] + intermediates + [end]
+    keep = [False] * len(full)
+    keep[0] = True
+    keep[-1] = True
+    stack = [(0, len(full) - 1)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= 1:
+            continue
+        max_d = -1.0
+        max_i = -1
+        a = full[lo]
+        b = full[hi]
+        for i in range(lo + 1, hi):
+            d = _perp_distance_meters(full[i], a, b)
+            if d > max_d:
+                max_d = d
+                max_i = i
+        if max_d > epsilon_m and max_i > 0:
+            keep[max_i] = True
+            stack.append((lo, max_i))
+            stack.append((max_i, hi))
+    return [full[i] for i in range(1, len(full) - 1) if keep[i]]
+
+
+def zigzag_encode_32(val: int) -> int:
+    v = val & 0xFFFFFFFF
+    if v & 0x80000000:
+        v_signed = v - 0x100000000
+    else:
+        v_signed = v
+    return ((v_signed << 1) ^ (v_signed >> 31)) & 0xFFFFFFFF
+
+
+def zigzag_decode_32(encoded: int) -> int:
+    u = encoded & 0xFFFFFFFF
+    res = (u >> 1) ^ -(u & 1)
+    # Keep signed 32-bit
+    res &= 0xFFFFFFFF
+    if res & 0x80000000:
+        res -= 0x100000000
+    return res
+
+
+def encode_varint_u32(val: int) -> bytes:
+    v = val & 0xFFFFFFFF
+    out = bytearray()
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+
+def decode_varint_u32(data: bytes, pos: int, end: int) -> Tuple[int, int]:
+    result = 0
+    shift = 0
+    for _ in range(5):
+        if pos >= end:
+            raise ValueError("Truncated LEB128 varint in geometry table")
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return result & 0xFFFFFFFF, pos
+        shift += 7
+    raise ValueError("LEB128 varint exceeds 5 bytes in geometry table")
+
+
 def parse_maxspeed_kmh(raw: Optional[str], default_kmh: float) -> float:
     if not raw:
         return default_kmh
@@ -184,12 +295,10 @@ def sha256_file_streaming(path: Path) -> str:
 def is_valid_pmtiles_file(path: Path) -> bool:
     if not path.is_file():
         return False
-    size = path.stat().st_size
-    if size < PMTILES_MIN_HEADER_BYTES:
+    if path.stat().st_size < PMTILES_MIN_HEADER_BYTES:
         return False
     with path.open("rb") as f:
-        head = f.read(len(PMTILES_MAGIC))
-    return head == PMTILES_MAGIC
+        return f.read(len(PMTILES_MAGIC)) == PMTILES_MAGIC
 
 
 def truncate_utf8_bytes(text: str, max_bytes: int = 65_535) -> bytes:
@@ -224,17 +333,16 @@ def atomic_write_bytes_text(dest: Path, content: str) -> None:
 
 def verify_aroute_binary(path: Path) -> Dict[str, int]:
     """
-    Strictly validates an `.aroute` v1 binary file byte-for-byte against
+    Strictly validates an `.aroute` **v2** binary file byte-for-byte against
     the invariants enforced by `OfflineArouteFormat.kt`.
     """
     if not path.is_file():
         raise ValueError(f"Missing .aroute file: {path}")
     file_size = path.stat().st_size
-    if file_size < HEADER_BYTES or file_size > MAX_AROUTE_FILE_BYTES:
-        raise ValueError(f"Invalid .aroute file size: {file_size}")
+    if file_size < HEADER_BYTES_V2 or file_size > MAX_AROUTE_FILE_BYTES:
+        raise ValueError(f"Invalid .aroute v2 file size: {file_size}")
 
     with path.open("rb") as f:
-        header_raw = f.read(HEADER_BYTES)
         (
             magic,
             version,
@@ -249,12 +357,13 @@ def verify_aroute_binary(path: Path) -> Dict[str, int]:
             cell_size_e6,
             string_table_offset,
             grid_offset,
-        ) = HEADER_STRUCT.unpack(header_raw)
+            geom_table_offset,
+        ) = HEADER_V2_STRUCT.unpack(f.read(HEADER_BYTES_V2))
 
         if magic != AROUTE_MAGIC:
             raise ValueError(f"Bad magic: {magic!r}")
-        if version != AROUTE_FORMAT_VERSION:
-            raise ValueError(f"Unsupported formatVersion: {version}")
+        if version != AROUTE_FORMAT_VERSION_V2:
+            raise ValueError(f"Expected formatVersion=2, got {version}")
         if min_lat_e6 >= max_lat_e6 or min_lon_e6 >= max_lon_e6:
             raise ValueError("Invalid header bbox ordering")
         if min_lat_e6 < -90_000_000 or max_lat_e6 > 90_000_000:
@@ -271,7 +380,7 @@ def verify_aroute_binary(path: Path) -> Dict[str, int]:
         if not (1 <= grid_cells <= MAX_GRID_CELLS):
             raise ValueError(f"gridCellCount out of bounds: {grid_cells}")
 
-        expected_str_offset = HEADER_BYTES + node_count * NODE_BYTES + edge_count * EDGE_BYTES * 2
+        expected_str_offset = HEADER_BYTES_V2 + node_count * NODE_BYTES + edge_count * EDGE_BYTES_V2 * 2
         if string_table_offset != expected_str_offset:
             raise ValueError(
                 f"stringTableOffset mismatch: got {string_table_offset}, expected {expected_str_offset}"
@@ -279,14 +388,16 @@ def verify_aroute_binary(path: Path) -> Dict[str, int]:
         if grid_offset < string_table_offset + 4:
             raise ValueError("gridOffset precedes string table")
 
-        expected_file_size = grid_offset + grid_cells * GRID_CELL_BYTES + node_count * 4
-        if file_size != expected_file_size:
+        expected_geom_offset = grid_offset + grid_cells * GRID_CELL_BYTES + node_count * 4
+        if geom_table_offset != expected_geom_offset:
             raise ValueError(
-                f"Exact file size mismatch: got {file_size}, expected {expected_file_size}"
+                f"geometryTableOffset mismatch: got {geom_table_offset}, expected {expected_geom_offset}"
             )
+        if geom_table_offset > file_size - 8:
+            raise ValueError("geometryTableOffset exceeds file size")
 
         # Verify nodes CSR ranges
-        f.seek(HEADER_BYTES)
+        f.seek(HEADER_BYTES_V2)
         fwd_total = 0
         rev_total = 0
         for idx in range(node_count):
@@ -304,7 +415,7 @@ def verify_aroute_binary(path: Path) -> Dict[str, int]:
         if fwd_total != edge_count or rev_total != edge_count:
             raise ValueError("CSR edge totals do not match edgeCount")
 
-        # Verify string table count and UTF-8 entries
+        # Verify string table
         f.seek(string_table_offset)
         (string_count,) = INT32_STRUCT.unpack(f.read(4))
         if not (0 <= string_count <= MAX_STRING_COUNT):
@@ -323,23 +434,68 @@ def verify_aroute_binary(path: Path) -> Dict[str, int]:
                 raise ValueError(f"String {sid} length out of bounds")
             f.read(str_len).decode("utf-8")
 
-        # Verify forward & reverse edges
-        fwd_edge_start_off = HEADER_BYTES + node_count * NODE_BYTES
-        rev_edge_start_off = fwd_edge_start_off + edge_count * EDGE_BYTES
+        # Verify geometry table (geomCount + 1 offsets + ZigZag/LEB128 blobs)
+        f.seek(geom_table_offset)
+        (geom_count,) = INT32_STRUCT.unpack(f.read(4))
+        if not (0 <= geom_count <= MAX_GEOM_COUNT):
+            raise ValueError(f"geomCount out of bounds: {geom_count}")
+        geom_data_start = geom_table_offset + 4 + (geom_count + 1) * 4
+        if geom_data_start > file_size:
+            raise ValueError("Geometry offset table overflows file")
+        geom_offsets = [INT32_STRUCT.unpack(f.read(4))[0] for _ in range(geom_count + 1)]
+        if geom_offsets[0] != 0:
+            raise ValueError("geomOffsets[0] must be 0")
+        for g_i in range(geom_count):
+            if geom_offsets[g_i + 1] < geom_offsets[g_i]:
+                raise ValueError(f"Non-monotonic geomOffsets at {g_i}")
+        if geom_data_start + geom_offsets[geom_count] != file_size:
+            raise ValueError(
+                f"Geometry table size mismatch: end={geom_data_start + geom_offsets[geom_count]}, file={file_size}"
+            )
+        raw_geom = f.read(geom_offsets[geom_count])
+        for g_i in range(geom_count):
+            g_start = geom_offsets[g_i]
+            g_end = geom_offsets[g_i + 1]
+            if g_end - g_start < 10:
+                raise ValueError(f"Geometry entry {g_i} too short")
+            (pt_cnt,) = UINT16_STRUCT.unpack_from(raw_geom, g_start)
+            if pt_cnt <= 0:
+                raise ValueError(f"Geometry entry {g_i} has 0 points")
+            lat_e6, lon_e6 = struct.unpack_from(">ii", raw_geom, g_start + 2)
+            pos = g_start + 10
+            if not (min_lat_e6 <= lat_e6 <= max_lat_e6 and min_lon_e6 <= lon_e6 <= max_lon_e6):
+                raise ValueError(f"Geometry {g_i} first point out of header bbox")
+            for _ in range(1, pt_cnt):
+                z_lat, pos = decode_varint_u32(raw_geom, pos, g_end)
+                z_lon, pos = decode_varint_u32(raw_geom, pos, g_end)
+                lat_e6 += zigzag_decode_32(z_lat)
+                lon_e6 += zigzag_decode_32(z_lon)
+                if not (min_lat_e6 <= lat_e6 <= max_lat_e6 and min_lon_e6 <= lon_e6 <= max_lon_e6):
+                    raise ValueError(f"Geometry {g_i} point out of header bbox")
+            if pos != g_end:
+                raise ValueError(f"Geometry {g_i} trailing bytes")
+
+        # Verify forward & reverse edges v2
+        fwd_edge_start_off = HEADER_BYTES_V2 + node_count * NODE_BYTES
+        rev_edge_start_off = fwd_edge_start_off + edge_count * EDGE_BYTES_V2
         for label, base_off in (("fwd", fwd_edge_start_off), ("rev", rev_edge_start_off)):
             f.seek(base_off)
             for e_idx in range(edge_count):
-                peer_node, _len_m, _time_s, road_class, _flags, _res, name_id = EDGE_STRUCT.unpack(
-                    f.read(EDGE_BYTES)
+                peer_node, len_m, time_s, road_class, _flags, _res, name_id, geom_id = EDGE_V2_STRUCT.unpack(
+                    f.read(EDGE_BYTES_V2)
                 )
                 if not (0 <= peer_node < node_count):
                     raise ValueError(f"{label} edge {e_idx} peer node out of bounds: {peer_node}")
+                if not (1 <= len_m <= 65_535) or not (1 <= time_s <= 65_535):
+                    raise ValueError(f"{label} edge {e_idx} invalid len/time: {len_m}/{time_s}")
                 if not (0 <= road_class <= 6):
                     raise ValueError(f"{label} edge {e_idx} roadClass out of bounds: {road_class}")
                 if name_id != -1 and not (0 <= name_id < string_count):
                     raise ValueError(f"{label} edge {e_idx} nameId out of bounds: {name_id}")
+                if geom_id != -1 and not (0 <= geom_id < geom_count):
+                    raise ValueError(f"{label} edge {e_idx} geomId out of bounds: {geom_id}")
 
-        # Verify spatial grid index covers every node exactly once
+        # Verify spatial grid
         f.seek(grid_offset)
         grid_cursor = 0
         for cell_idx in range(grid_cells):
@@ -349,7 +505,6 @@ def verify_aroute_binary(path: Path) -> Dict[str, int]:
             grid_cursor += n_cnt
         if grid_cursor != node_count:
             raise ValueError(f"Grid entry count {grid_cursor} != nodeCount {node_count}")
-
         seen_nodes: Set[int] = set()
         for _ in range(node_count):
             (nid,) = INT32_STRUCT.unpack(f.read(4))
@@ -362,6 +517,7 @@ def verify_aroute_binary(path: Path) -> Dict[str, int]:
         "nodeCount": node_count,
         "edgeCount": edge_count,
         "stringCount": string_count,
+        "geomCount": geom_count,
         "gridRows": grid_rows,
         "gridCols": grid_cols,
     }
@@ -383,15 +539,45 @@ def _extract_edges_from_ways(
     node_coords: Dict[int, Tuple[float, float]],
     toll_nodes: Set[int],
     bbox: Tuple[float, float, float, float],
-) -> Tuple[List[Tuple[float, float]], List[Tuple[int, int, int, int, int, int, Optional[str]]]]:
+) -> Tuple[
+    List[Tuple[float, float]],
+    List[Tuple[int, int, int, int, int, int, Optional[str], List[Tuple[float, float]]]],
+]:
     min_lat, max_lat, min_lon, max_lon = bbox
-    raw_edges: List[Tuple[int, int, int, int, int, int, Optional[str]]] = []
-    used_osm_ids: Set[int] = set()
 
+    def in_bbox(nid: int) -> bool:
+        c = node_coords.get(nid)
+        return c is not None and min_lat <= c[0] <= max_lat and min_lon <= c[1] <= max_lon
+
+    # Step A: count node occurrences across all drivable ways to find anchors
+    node_occ: Dict[int, int] = defaultdict(int)
+    valid_ways: List[Tuple[List[int], Dict[str, str]]] = []
     for nd_refs, tags in ways:
-        profile = _should_keep_way(tags)
-        if profile is None or len(nd_refs) < 2:
+        if _should_keep_way(tags) is None or len(nd_refs) < 2:
             continue
+        valid_ways.append((nd_refs, tags))
+        for nid in nd_refs:
+            if in_bbox(nid):
+                node_occ[nid] += 1
+
+    anchors: Set[int] = {nid for nid, cnt in node_occ.items() if cnt > 1}
+    anchors.update(nid for nid in toll_nodes if in_bbox(nid))
+
+    for nd_refs, _tags in valid_ways:
+        in_refs = [nid for nid in nd_refs if in_bbox(nid)]
+        if len(in_refs) >= 2:
+            anchors.add(in_refs[0])
+            anchors.add(in_refs[-1])
+            # Promote midpoint of closed loop so we never emit self-loop A -> A
+            if in_refs[0] == in_refs[-1] and len(in_refs) >= 3:
+                anchors.add(in_refs[len(in_refs) // 2])
+
+    # Contract sub-chains between anchors within each way (cutting at <= 800 m)
+    # Record as mutable dicts keyed by chain index for Step B degree-2 contraction
+    chains: List[Dict] = []
+    for nd_refs, tags in valid_ways:
+        profile = _should_keep_way(tags)
+        assert profile is not None
         road_class, default_speed = profile
         speed_kmh = parse_maxspeed_kmh(tags.get("maxspeed"), default_speed)
         speed_mps = max(1.0, speed_kmh / 3.6)
@@ -411,40 +597,183 @@ def _extract_edges_from_ways(
             direction = 0
 
         way_toll = tags.get("toll", "").strip().lower() == "yes"
+        base_flags = EDGE_FLAG_ROUNDABOUT if is_roundabout else 0
+        if way_toll:
+            base_flags |= EDGE_FLAG_TOLL
         name = (tags.get("name") or tags.get("ref") or "").strip() or None
 
-        for i in range(len(nd_refs) - 1):
-            a_id = nd_refs[i]
-            b_id = nd_refs[i + 1]
-            if a_id == b_id:
-                continue
-            a_coord = node_coords.get(a_id)
-            b_coord = node_coords.get(b_id)
-            if a_coord is None or b_coord is None:
-                continue
-            a_lat, a_lon = a_coord
-            b_lat, b_lon = b_coord
-            if not (min_lat <= a_lat <= max_lat and min_lon <= a_lon <= max_lon):
-                continue
-            if not (min_lat <= b_lat <= max_lat and min_lon <= b_lon <= max_lon):
-                continue
+        chain_start: Optional[int] = None
+        intermediates: List[int] = []
+        accum_dist = 0.0
+        accum_time = 0.0
+        prev_nid: Optional[int] = None
 
-            dist_m = max(1, min(65_535, int(round(haversine_meters(a_lat, a_lon, b_lat, b_lon)))))
-            time_s = max(1, min(65_535, int(round(dist_m / speed_mps))))
-            flags = 0
-            if is_roundabout:
-                flags |= EDGE_FLAG_ROUNDABOUT
-            if way_toll or a_id in toll_nodes or b_id in toll_nodes:
+        def flush_chain(end_nid: int) -> None:
+            nonlocal chain_start, intermediates, accum_dist, accum_time
+            if chain_start is None or chain_start == end_nid or accum_dist <= 0.0:
+                return
+            flags = base_flags
+            if chain_start in toll_nodes or end_nid in toll_nodes:
                 flags |= EDGE_FLAG_TOLL
+            inter_coords = [node_coords[x] for x in intermediates]
+            if direction == 0:
+                chains.append({
+                    "u": chain_start, "v": end_nid, "dist": accum_dist, "time": accum_time,
+                    "rc": road_class, "flags": flags, "speed": speed_kmh, "name": name,
+                    "geom": inter_coords, "bidir": True,
+                })
+            elif direction == 1:
+                chains.append({
+                    "u": chain_start, "v": end_nid, "dist": accum_dist, "time": accum_time,
+                    "rc": road_class, "flags": flags, "speed": speed_kmh, "name": name,
+                    "geom": inter_coords, "bidir": False,
+                })
+            else:
+                chains.append({
+                    "u": end_nid, "v": chain_start, "dist": accum_dist, "time": accum_time,
+                    "rc": road_class, "flags": flags, "speed": speed_kmh, "name": name,
+                    "geom": list(reversed(inter_coords)), "bidir": False,
+                })
 
-            if direction in (0, 1):
-                raw_edges.append((a_id, b_id, dist_m, time_s, road_class, flags, name))
-                used_osm_ids.add(a_id)
-                used_osm_ids.add(b_id)
-            if direction in (0, -1):
-                raw_edges.append((b_id, a_id, dist_m, time_s, road_class, flags, name))
-                used_osm_ids.add(a_id)
-                used_osm_ids.add(b_id)
+        for nid in nd_refs:
+            if not in_bbox(nid):
+                if chain_start is not None and prev_nid is not None and prev_nid != chain_start:
+                    flush_chain(prev_nid)
+                chain_start = None
+                intermediates = []
+                accum_dist = 0.0
+                accum_time = 0.0
+                prev_nid = None
+                continue
+
+            if chain_start is None:
+                chain_start = nid
+                prev_nid = nid
+                intermediates = []
+                accum_dist = 0.0
+                accum_time = 0.0
+                continue
+
+            if nid == prev_nid:
+                continue
+
+            p_coord = node_coords[prev_nid]  # type: ignore[index]
+            c_coord = node_coords[nid]
+            seg_d = haversine_meters(p_coord[0], p_coord[1], c_coord[0], c_coord[1])
+            seg_t = seg_d / speed_mps
+
+            if accum_dist > 0.0 and accum_dist + seg_d > MAX_CONTRACTED_EDGE_METERS:
+                flush_chain(prev_nid)  # type: ignore[arg-type]
+                chain_start = prev_nid
+                intermediates = []
+                accum_dist = seg_d
+                accum_time = seg_t
+            else:
+                if prev_nid != chain_start:
+                    intermediates.append(prev_nid)  # type: ignore[arg-type]
+                accum_dist += seg_d
+                accum_time += seg_t
+
+            if nid in anchors:
+                flush_chain(nid)
+                chain_start = nid
+                intermediates = []
+                accum_dist = 0.0
+                accum_time = 0.0
+
+            prev_nid = nid
+
+        if chain_start is not None and prev_nid is not None and prev_nid != chain_start and accum_dist > 0.0:
+            flush_chain(prev_nid)
+
+    # Step B: contract degree-2 nodes split across consecutive ways with identical attributes
+    active = [True] * len(chains)
+    incident: Dict[int, Set[int]] = defaultdict(set)
+    for idx, ch in enumerate(chains):
+        incident[ch["u"]].add(idx)
+        incident[ch["v"]].add(idx)
+
+    def has_parallel(a: int, b: int, bidir: bool) -> bool:
+        for ei in incident[a]:
+            if not active[ei]:
+                continue
+            ec = chains[ei]
+            if ec["u"] == a and ec["v"] == b:
+                return True
+            if (bidir or ec["bidir"]) and ec["u"] == b and ec["v"] == a:
+                return True
+        return False
+
+    for b_node in list(incident.keys()):
+        if b_node in toll_nodes:
+            continue
+        inc = [i for i in incident[b_node] if active[i]]
+        if len(inc) != 2:
+            continue
+        i1, i2 = inc
+        c1, c2 = chains[i1], chains[i2]
+        if c1["rc"] != c2["rc"] or c1["flags"] != c2["flags"] or c1["name"] != c2["name"]:
+            continue
+        if abs(c1["speed"] - c2["speed"]) > 1.0:
+            continue
+        if c1["dist"] + c2["dist"] > MAX_CONTRACTED_EDGE_METERS:
+            continue
+        if c1["bidir"] and c2["bidir"]:
+            a_node = c1["v"] if c1["u"] == b_node else c1["u"]
+            c_node = c2["v"] if c2["u"] == b_node else c2["u"]
+            if a_node == c_node or has_parallel(a_node, c_node, True):
+                continue
+            g1 = list(reversed(c1["geom"])) if c1["u"] == b_node else list(c1["geom"])
+            g2 = list(c2["geom"]) if c2["u"] == b_node else list(reversed(c2["geom"]))
+            c1["u"], c1["v"] = a_node, c_node
+            c1["dist"] += c2["dist"]
+            c1["time"] += c2["time"]
+            c1["geom"] = g1 + [node_coords[b_node]] + g2
+            active[i2] = False
+            incident[b_node].discard(i1)
+            incident[b_node].discard(i2)
+            incident[c_node].discard(i2)
+            incident[c_node].add(i1)
+        elif not c1["bidir"] and not c2["bidir"]:
+            if c1["v"] == b_node and c2["u"] == b_node:
+                in_c, out_c, out_i = c1, c2, i2
+            elif c2["v"] == b_node and c1["u"] == b_node:
+                in_c, out_c, out_i = c2, c1, i1
+            else:
+                continue
+            a_node, c_node = in_c["u"], out_c["v"]
+            if a_node == c_node or has_parallel(a_node, c_node, False):
+                continue
+            in_i = i1 if in_c is c1 else i2
+            in_c["v"] = c_node
+            in_c["dist"] += out_c["dist"]
+            in_c["time"] += out_c["time"]
+            in_c["geom"] = list(in_c["geom"]) + [node_coords[b_node]] + list(out_c["geom"])
+            active[out_i] = False
+            incident[b_node].discard(in_i)
+            incident[b_node].discard(out_i)
+            incident[c_node].discard(out_i)
+            incident[c_node].add(in_i)
+
+    # Step C: simplify intermediate points (DP epsilon=2m) and emit directed edges
+    raw_edges: List[Tuple[int, int, int, int, int, int, Optional[str], List[Tuple[float, float]]]] = []
+    used_osm_ids: Set[int] = set()
+    for idx, ch in enumerate(chains):
+        if not active[idx]:
+            continue
+        u, v = ch["u"], ch["v"]
+        if u == v:
+            continue
+        dist_m = max(1, min(65_535, int(round(ch["dist"]))))
+        time_s = max(1, min(65_535, int(round(ch["time"]))))
+        simplified = simplify_intermediate_dp(
+            node_coords[u], ch["geom"], node_coords[v], DOUGLAS_PEUCKER_EPSILON_METERS
+        )
+        raw_edges.append((u, v, dist_m, time_s, ch["rc"], ch["flags"], ch["name"], simplified))
+        used_osm_ids.add(u)
+        used_osm_ids.add(v)
+        if ch["bidir"]:
+            raw_edges.append((v, u, dist_m, time_s, ch["rc"], ch["flags"], ch["name"], list(reversed(simplified))))
 
     if not used_osm_ids or not raw_edges:
         raise ValueError("No drivable roads/nodes found inside bbox; refusing to emit empty .aroute")
@@ -453,8 +782,8 @@ def _extract_edges_from_ways(
     osm_to_idx = {osm_id: idx for idx, osm_id in enumerate(sorted_osm_ids)}
     nodes = [node_coords[osm_id] for osm_id in sorted_osm_ids]
     edges = [
-        (osm_to_idx[u], osm_to_idx[v], dist_m, time_s, rc, fl, nm)
-        for (u, v, dist_m, time_s, rc, fl, nm) in raw_edges
+        (osm_to_idx[u], osm_to_idx[v], dist_m, time_s, rc, fl, nm, geom)
+        for (u, v, dist_m, time_s, rc, fl, nm, geom) in raw_edges
     ]
     return nodes, edges
 
@@ -540,10 +869,32 @@ def _read_osm_pbf(
     return ways, node_coords, toll_nodes
 
 
+def choose_adaptive_cell_size_e6(
+    min_lat_e6: int,
+    max_lat_e6: int,
+    min_lon_e6: int,
+    max_lon_e6: int,
+    requested_cell_size_e6: int,
+) -> int:
+    safe_cell = max(1_000, requested_cell_size_e6)
+    span_lat = max(1, max_lat_e6 - min_lat_e6)
+    span_lon = max(1, max_lon_e6 - min_lon_e6)
+    rows = (span_lat // safe_cell) + 1
+    cols = (span_lon // safe_cell) + 1
+    if rows * cols <= ADAPTIVE_TARGET_GRID_CELLS:
+        return safe_cell
+    area = float(span_lat) * float(span_lon)
+    adapted = int(math.ceil(math.sqrt(area / float(ADAPTIVE_TARGET_GRID_CELLS))))
+    safe_cell = max(safe_cell, adapted)
+    while (((span_lat // safe_cell) + 1) * ((span_lon // safe_cell) + 1)) > ADAPTIVE_TARGET_GRID_CELLS:
+        safe_cell = int(math.ceil(safe_cell * 1.1))
+    return safe_cell
+
+
 def write_aroute_binary(
     dest_path: Path,
     nodes: List[Tuple[float, float]],
-    edges: List[Tuple[int, int, int, int, int, int, Optional[str]]],
+    edges: List[Tuple[int, int, int, int, int, int, Optional[str], List[Tuple[float, float]]]],
     bbox: Tuple[float, float, float, float],
     cell_size_e6: int = 20_000,
 ) -> Dict[str, int]:
@@ -572,32 +923,37 @@ def write_aroute_binary(
         lo = int(round(lon * 1_000_000.0))
         node_lat_e6.append(la)
         node_lon_e6.append(lo)
-        if la < min_lat_e6:
-            min_lat_e6 = la
-        if la > max_lat_e6:
-            max_lat_e6 = la
-        if lo < min_lon_e6:
-            min_lon_e6 = lo
-        if lo > max_lon_e6:
-            max_lon_e6 = lo
+        min_lat_e6 = min(min_lat_e6, la)
+        max_lat_e6 = max(max_lat_e6, la)
+        min_lon_e6 = min(min_lon_e6, lo)
+        max_lon_e6 = max(max_lon_e6, lo)
+    for _u, _v, _lm, _ts, _rc, _fl, _nm, geom in edges:
+        for lat, lon in geom:
+            la = int(round(lat * 1_000_000.0))
+            lo = int(round(lon * 1_000_000.0))
+            min_lat_e6 = min(min_lat_e6, la)
+            max_lat_e6 = max(max_lat_e6, la)
+            min_lon_e6 = min(min_lon_e6, lo)
+            max_lon_e6 = max(max_lon_e6, lo)
     if min_lat_e6 == max_lat_e6:
         max_lat_e6 += 1_000
     if min_lon_e6 == max_lon_e6:
         max_lon_e6 += 1_000
 
-    grid_rows = max(1, ((max_lat_e6 - min_lat_e6) // cell_size_e6) + 1)
-    grid_cols = max(1, ((max_lon_e6 - min_lon_e6) // cell_size_e6) + 1)
+    effective_cell_e6 = choose_adaptive_cell_size_e6(
+        min_lat_e6, max_lat_e6, min_lon_e6, max_lon_e6, cell_size_e6
+    )
+    grid_rows = max(1, ((max_lat_e6 - min_lat_e6) // effective_cell_e6) + 1)
+    grid_cols = max(1, ((max_lon_e6 - min_lon_e6) // effective_cell_e6) + 1)
     grid_cells = grid_rows * grid_cols
     if grid_cells > MAX_GRID_CELLS:
-        raise ValueError(
-            f"gridCellCount {grid_cells} exceeds MAX_GRID_CELLS ({MAX_GRID_CELLS}); increase --cell-size-e6"
-        )
+        raise ValueError(f"gridCellCount {grid_cells} exceeds MAX_GRID_CELLS ({MAX_GRID_CELLS})")
 
     # Deduplicated UTF-8 string table
     str_to_id: Dict[str, int] = {}
     str_bytes_list: List[bytes] = []
 
-    def intern(name: Optional[str]) -> int:
+    def intern_str(name: Optional[str]) -> int:
         if not name:
             return -1
         clean = name.strip()
@@ -613,17 +969,53 @@ def write_aroute_binary(
         str_bytes_list.append(truncate_utf8_bytes(clean))
         return sid
 
-    fwd_adj: List[List[Tuple[int, int, int, int, int, int]]] = [[] for _ in range(node_count)]
-    rev_adj: List[List[Tuple[int, int, int, int, int, int]]] = [[] for _ in range(node_count)]
-    for u, v, length_m, time_s, rc, flags, name in edges:
-        name_id = intern(name)
-        fwd_adj[u].append((v, length_m, time_s, rc, flags, name_id))
-        rev_adj[v].append((u, length_m, time_s, rc, flags, name_id))
+    # Deduplicated ZigZag/LEB128 geometry table
+    geom_key_to_id: Dict[Tuple[Tuple[int, int], ...], int] = {}
+    geom_blobs: List[bytes] = []
+
+    def intern_geom(pts: List[Tuple[float, float]]) -> Tuple[int, bool]:
+        if not pts:
+            return -1, False
+        clamped = pts[:65_535]
+        key = tuple((int(round(la * 1_000_000.0)), int(round(lo * 1_000_000.0))) for la, lo in clamped)
+        existing = geom_key_to_id.get(key)
+        if existing is not None:
+            return existing, False
+        rev_key = tuple(reversed(key))
+        existing_rev = geom_key_to_id.get(rev_key)
+        if existing_rev is not None:
+            return existing_rev, True
+        if len(geom_blobs) >= MAX_GEOM_COUNT:
+            return -1, False
+        gid = len(geom_blobs)
+        geom_key_to_id[key] = gid
+        buf = bytearray()
+        buf.extend(UINT16_STRUCT.pack(len(key)))
+        prev_la, prev_lo = key[0]
+        buf.extend(struct.pack(">ii", prev_la, prev_lo))
+        for la, lo in key[1:]:
+            buf.extend(encode_varint_u32(zigzag_encode_32(la - prev_la)))
+            buf.extend(encode_varint_u32(zigzag_encode_32(lo - prev_lo)))
+            prev_la, prev_lo = la, lo
+        geom_blobs.append(bytes(buf))
+        return gid, False
+
+    fwd_adj: List[List[Tuple[int, int, int, int, int, int, int]]] = [[] for _ in range(node_count)]
+    rev_adj: List[List[Tuple[int, int, int, int, int, int, int]]] = [[] for _ in range(node_count)]
+    for u, v, length_m, time_s, rc, flags, name, geom in edges:
+        name_id = intern_str(name)
+        geom_id, is_rev = intern_geom(geom)
+        final_flags = flags | (EDGE_FLAG_GEOM_REVERSED if is_rev else 0)
+        lm = max(1, min(65_535, length_m))
+        ts = max(1, min(65_535, time_s))
+        # CRITICAL: revEdge stores identical flags and geom_id (NEVER invert EDGE_FLAG_GEOM_REVERSED).
+        fwd_adj[u].append((v, lm, ts, rc, final_flags, name_id, geom_id))
+        rev_adj[v].append((u, lm, ts, rc, final_flags, name_id, geom_id))
 
     grid_buckets: List[List[int]] = [[] for _ in range(grid_cells)]
     for idx in range(node_count):
-        row = max(0, min(grid_rows - 1, (node_lat_e6[idx] - min_lat_e6) // cell_size_e6))
-        col = max(0, min(grid_cols - 1, (node_lon_e6[idx] - min_lon_e6) // cell_size_e6))
+        row = max(0, min(grid_rows - 1, (node_lat_e6[idx] - min_lat_e6) // effective_cell_e6))
+        col = max(0, min(grid_cols - 1, (node_lon_e6[idx] - min_lon_e6) // effective_cell_e6))
         grid_buckets[row * grid_cols + col].append(idx)
 
     string_offsets: List[int] = []
@@ -632,9 +1024,17 @@ def write_aroute_binary(
         string_offsets.append(running_str_off)
         running_str_off += 2 + len(b)
 
-    string_table_offset = HEADER_BYTES + node_count * NODE_BYTES + edge_count * 2 * EDGE_BYTES
+    geom_offsets: List[int] = []
+    running_geom_off = 0
+    for blob in geom_blobs:
+        geom_offsets.append(running_geom_off)
+        running_geom_off += len(blob)
+    geom_offsets.append(running_geom_off)
+
+    string_table_offset = HEADER_BYTES_V2 + node_count * NODE_BYTES + edge_count * 2 * EDGE_BYTES_V2
     grid_offset = string_table_offset + 4 + len(str_bytes_list) * 4 + running_str_off
-    expected_total_size = grid_offset + grid_cells * GRID_CELL_BYTES + node_count * 4
+    geom_table_offset = grid_offset + grid_cells * GRID_CELL_BYTES + node_count * 4
+    expected_total_size = geom_table_offset + 4 + (len(geom_blobs) + 1) * 4 + running_geom_off
     if expected_total_size > MAX_AROUTE_FILE_BYTES:
         raise ValueError(
             f"Projected .aroute size {expected_total_size} exceeds MAX_AROUTE_FILE_BYTES ({MAX_AROUTE_FILE_BYTES})"
@@ -644,11 +1044,11 @@ def write_aroute_binary(
     tmp_path = dest_path.with_name(dest_path.name + ".tmp")
     try:
         with tmp_path.open("wb") as f:
-            # 1. Header (64 B)
+            # 1. Header v2 (72 B)
             f.write(
-                HEADER_STRUCT.pack(
+                HEADER_V2_STRUCT.pack(
                     AROUTE_MAGIC,
-                    AROUTE_FORMAT_VERSION,
+                    AROUTE_FORMAT_VERSION_V2,
                     min_lat_e6,
                     max_lat_e6,
                     min_lon_e6,
@@ -657,9 +1057,10 @@ def write_aroute_binary(
                     edge_count,
                     grid_rows,
                     grid_cols,
-                    cell_size_e6,
+                    effective_cell_e6,
                     string_table_offset,
                     grid_offset,
+                    geom_table_offset,
                 )
             )
             # 2. Nodes (24 B each)
@@ -668,26 +1069,17 @@ def write_aroute_binary(
             for idx in range(node_count):
                 fc = len(fwd_adj[idx])
                 rc = len(rev_adj[idx])
-                f.write(
-                    NODE_STRUCT.pack(
-                        node_lat_e6[idx],
-                        node_lon_e6[idx],
-                        fwd_cursor,
-                        fc,
-                        rev_cursor,
-                        rc,
-                    )
-                )
+                f.write(NODE_STRUCT.pack(node_lat_e6[idx], node_lon_e6[idx], fwd_cursor, fc, rev_cursor, rc))
                 fwd_cursor += fc
                 rev_cursor += rc
-            # 3. Forward edges (16 B each)
+            # 3. Forward edges v2 (20 B each)
             for idx in range(node_count):
-                for target, lm, ts, rc, fl, nid in fwd_adj[idx]:
-                    f.write(EDGE_STRUCT.pack(target, lm, ts, rc, fl, 0, nid))
-            # 4. Reverse edges (16 B each)
+                for target, lm, ts, rc, fl, nid, gid in fwd_adj[idx]:
+                    f.write(EDGE_V2_STRUCT.pack(target, lm, ts, rc, fl, 0, nid, gid))
+            # 4. Reverse edges v2 (20 B each — identical flags & geomId)
             for idx in range(node_count):
-                for source, lm, ts, rc, fl, nid in rev_adj[idx]:
-                    f.write(EDGE_STRUCT.pack(source, lm, ts, rc, fl, 0, nid))
+                for source, lm, ts, rc, fl, nid, gid in rev_adj[idx]:
+                    f.write(EDGE_V2_STRUCT.pack(source, lm, ts, rc, fl, 0, nid, gid))
             # 5. String table
             f.write(INT32_STRUCT.pack(len(str_bytes_list)))
             for off in string_offsets:
@@ -703,6 +1095,13 @@ def write_aroute_binary(
             for bucket in grid_buckets:
                 for nid in bucket:
                     f.write(INT32_STRUCT.pack(nid))
+            # 7. Geometry table (v2)
+            f.write(INT32_STRUCT.pack(len(geom_blobs)))
+            for off in geom_offsets:
+                f.write(INT32_STRUCT.pack(off))
+            for blob in geom_blobs:
+                f.write(blob)
+
             f.flush()
             os.fsync(f.fileno())
 
@@ -847,7 +1246,7 @@ def load_config(config_path: Path) -> Dict:
 def build_arg_parser() -> argparse.ArgumentParser:
     script_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(
-        description="Build offline regional .pmtiles + .aroute v1 packs and catalog.json for Aureon Drive."
+        description="Build offline regional .pmtiles + .aroute v2 packs and catalog.json for Aureon Drive."
     )
     parser.add_argument("--config", type=Path, default=script_dir / "regions_config.json")
     parser.add_argument("--region", action="append", default=[], help="Region ID to build (repeatable)")
@@ -920,8 +1319,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             )
             aroute_built = aroute_dest
             print(
-                f"[aroute] OK {aroute_dest.name} "
-                f"(nodes={stats['nodeCount']}, edges={stats['edgeCount']}, bytes={stats['fileSizeBytes']})"
+                f"[aroute-v2] OK {aroute_dest.name} "
+                f"(nodes={stats['nodeCount']}, edges={stats['edgeCount']}, "
+                f"geoms={stats['geomCount']}, bytes={stats['fileSizeBytes']})"
             )
 
         if is_valid_pmtiles_file(pmtiles_dest):
