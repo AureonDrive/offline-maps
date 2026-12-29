@@ -48,7 +48,7 @@ MAX_STRING_COUNT = 1_000_000
 EDGE_FLAG_ROUNDABOUT = 0x01
 EDGE_FLAG_TOLL = 0x02
 
-HEADER_STRUCT = struct.Struct(">8siiiiiiiiiqq")
+HEADER_STRUCT = struct.Struct(">8s10i2q")
 NODE_STRUCT = struct.Struct(">iiiiii")
 EDGE_STRUCT = struct.Struct(">iHHBBhi")
 GRID_CELL_STRUCT = struct.Struct(">ii")
