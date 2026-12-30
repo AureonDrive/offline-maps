@@ -6,9 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       region_filter:
-        description: "Region filter: 'all' (enabled=true) or comma-separated IDs (e.g. cl-araucania,cl-biobio)"
+        description: "Region filter: 'all' (enabled=true) or comma-separated IDs (e.g. cl-sur,cl-centro)"
         required: true
-        default: "cl-araucania"
+        default: "cl-sur"
+      rebuild_catalog:
+        description: "Rebuild catalog.json from scratch with only the regions built in this run (use true when replacing old region IDs)"
+        type: boolean
+        required: false
+        default: false
       pmtiles_source:
         description: "Source planet/country .pmtiles URL or local path for `pmtiles extract`"
         required: true
@@ -61,17 +66,24 @@ jobs:
           PMTILES_SOURCE: ${{ inputs.pmtiles_source }}
           PUBLISH_TARGET: ${{ inputs.publish_target }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          REBUILD_CATALOG: ${{ inputs.rebuild_catalog }}
           R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
         run: |
           OUT_DIR="${RUNNER_TEMP}/aureon-offline-dist"
           OSM_CACHE="${RUNNER_TEMP}/osm-cache"
           mkdir -p "${OUT_DIR}" "${OSM_CACHE}"
 
+          if [ "${REBUILD_CATALOG}" = "true" ]; then
+            rm -f "${OUT_DIR}/catalog.json"
+          fi
+
           if [ "${PUBLISH_TARGET}" = "cloudflare-r2" ]; then
             export BASE_URL="${R2_PUBLIC_BASE_URL%/}"
           else
             export BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
-            gh release download "${RELEASE_TAG}" -p catalog.json -D "${OUT_DIR}" --clobber 2>/dev/null || true
+            if [ "${REBUILD_CATALOG}" != "true" ]; then
+              gh release download "${RELEASE_TAG}" -p catalog.json -D "${OUT_DIR}" --clobber 2>/dev/null || true
+            fi
           fi
 
           python3 - <<'PY'
