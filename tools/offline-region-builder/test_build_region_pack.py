@@ -197,7 +197,7 @@ class BuildRegionPackTest(unittest.TestCase):
 
             rc = brp.main(
                 [
-                    "--region", "cl-araucania",
+                    "--region", "cl-sur",
                     "--out-dir", str(out_dir),
                     "--base-url", "https://cdn.example.org/maps/",
                     "--osm-input", str(osm_file),
@@ -205,35 +205,28 @@ class BuildRegionPackTest(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            self.assertTrue((out_dir / "cl-araucania.aroute").is_file())
+            self.assertTrue((out_dir / "cl-sur.aroute").is_file())
             self.assertFalse((out_dir / "catalog.json").exists())
 
-            existing_catalog = {
-                "schemaVersion": 1,
-                "updatedAt": "2026-01-01T00:00:00Z",
-                "regions": [
-                    {
-                        "id": "cl-biobio",
-                        "countryCode": "CL",
-                        "countryName": "Chile",
-                        "name": "Biobío",
-                        "version": "2026.01",
-                        "minLat": -38.5,
-                        "maxLat": -36.4,
-                        "minLon": -73.7,
-                        "maxLon": -70.95,
-                        "pmtilesUrl": "https://cdn.example.org/maps/cl-biobio.pmtiles",
-                        "pmtilesSizeBytes": 1000,
-                    }
-                ],
-            }
-            (out_dir / "catalog.json").write_text(json.dumps(existing_catalog), encoding="utf-8")
             pmtiles_bytes = b"PMTiles\x03" + b"\x00" * 128
-            (out_dir / "cl-araucania.pmtiles").write_bytes(pmtiles_bytes)
+            (out_dir / "cl-sur.pmtiles").write_bytes(pmtiles_bytes)
+            (out_dir / "cl-centro.pmtiles").write_bytes(pmtiles_bytes)
 
+            # Simulate rebuild_catalog=true: start clean, merge 2 regions in sequence
             rc = brp.main(
                 [
-                    "--region", "cl-araucania",
+                    "--region", "cl-sur",
+                    "--out-dir", str(out_dir),
+                    "--base-url", "https://cdn.example.org/maps/",
+                    "--osm-input", str(osm_file),
+                    "--skip-pmtiles",
+                    "--merge-existing-catalog",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rc = brp.main(
+                [
+                    "--region", "cl-centro",
                     "--out-dir", str(out_dir),
                     "--base-url", "https://cdn.example.org/maps/",
                     "--osm-input", str(osm_file),
@@ -244,11 +237,33 @@ class BuildRegionPackTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             catalog = json.loads((out_dir / "catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(catalog["schemaVersion"], 1)
-            self.assertEqual({r["id"] for r in catalog["regions"]}, {"cl-araucania", "cl-biobio"})
-            araucania = next(r for r in catalog["regions"] if r["id"] == "cl-araucania")
-            self.assertEqual(araucania["pmtilesSha256"], hashlib.sha256(pmtiles_bytes).hexdigest())
-            self.assertEqual(len(araucania["arouteSha256"]), 64)
-            self.assertNotIn("//cl-araucania", araucania["pmtilesUrl"])
+            self.assertEqual({r["id"] for r in catalog["regions"]}, {"cl-sur", "cl-centro"})
+            sur = next(r for r in catalog["regions"] if r["id"] == "cl-sur")
+            centro = next(r for r in catalog["regions"] if r["id"] == "cl-centro")
+            self.assertEqual(sur["pmtilesSha256"], hashlib.sha256(pmtiles_bytes).hexdigest())
+            self.assertEqual(len(sur["arouteSha256"]), 64)
+            self.assertNotIn("//cl-sur", sur["pmtilesUrl"])
+            self.assertEqual(centro["includes"], ["cl-rm"])
+            self.assertEqual(centro["coreBbox"], [-72.85, -36.2, -69.75, -32.2])
+            self.assertIn("Valparaíso", centro["subtitle"])
+
+            # Retrocompatibility when subtitle, includes, coreBbox are omitted
+            minimal_entry = brp.build_catalog_entry(
+                region={
+                    "id": "xx-min",
+                    "countryCode": "XX",
+                    "countryName": "Test",
+                    "name": "Minimal",
+                    "bbox": {"minLat": -10.0, "maxLat": -9.0, "minLon": -70.0, "maxLon": -69.0},
+                },
+                version="2026.12",
+                base_url="https://cdn.example.org/maps",
+                pmtiles_path=out_dir / "cl-sur.pmtiles",
+                aroute_path=None,
+            )
+            self.assertNotIn("subtitle", minimal_entry)
+            self.assertNotIn("includes", minimal_entry)
+            self.assertNotIn("coreBbox", minimal_entry)
 
     def test_validation_rejects_unsafe_inputs(self):
         self.assertFalse(brp.is_safe_region_id("../evil"))
@@ -260,23 +275,70 @@ class BuildRegionPackTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             brp.normalize_base_url("http://insecure.example.org/maps")
 
+    def test_load_config_validation_errors(self):
+        base_reg = {
+            "id": "r-a",
+            "countryCode": "CL",
+            "countryName": "Chile",
+            "name": "A",
+            "bbox": {"minLat": -35.0, "maxLat": -34.0, "minLon": -72.0, "maxLon": -71.0},
+        }
+        cases = [
+            # coreBbox outside bbox
+            [{"id": "r-a", **base_reg, "coreBbox": {"minLat": -36.0, "maxLat": -34.0, "minLon": -72.0, "maxLon": -71.0}}],
+            # non-string subtitle
+            [{**base_reg, "subtitle": 123}],
+            # unknown include id
+            [{**base_reg, "includes": ["missing-id"]}],
+            # unsafe include id
+            [{**base_reg, "includes": ["../evil"]}],
+            # duplicate include id
+            [{**base_reg, "id": "r-a", "includes": ["r-b", "r-b"]}, {**base_reg, "id": "r-b"}],
+            # self-include
+            [{**base_reg, "includes": ["r-a"]}],
+            # cycle a -> b -> a
+            [{**base_reg, "id": "r-a", "includes": ["r-b"]}, {**base_reg, "id": "r-b", "includes": ["r-a"]}],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, regs in enumerate(cases):
+                cfg_file = Path(tmp) / f"bad_{idx}.json"
+                cfg_file.write_text(json.dumps({"regions": regs}), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Case {idx} should fail validation"):
+                    brp.load_config(cfg_file)
+
     def test_repo_regions_config_is_valid(self):
         cfg_path = Path(__file__).resolve().parent / "regions_config.json"
+        raw_bytes = cfg_path.read_bytes()
+        self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), "regions_config.json must not have UTF-8 BOM")
+        raw_text = raw_bytes.decode("utf-8")
+        for expected_word in ("Región", "Tarapacá", "Valparaíso", "Ñuble", "Biobío", "La Araucanía", "Los Ríos", "Aysén"):
+            self.assertIn(expected_word, raw_text)
+
         cfg = brp.load_config(cfg_path)
         self.assertEqual(
             cfg.get("defaultBaseUrl"),
             "https://github.com/AureonDrive/offline-maps/releases/download/offline-maps-v1",
         )
         regions = cfg["regions"]
-        self.assertFalse(any(r["id"] == "cl-macrozona-sur" for r in regions))
-        chile_individual = [r for r in regions if r["countryCode"] == "CL" and not r.get("isCountryPack")]
-        country_packs = [r for r in regions if r.get("isCountryPack")]
+        expected_cl_ids = ["cl-rm", "cl-norte", "cl-centro", "cl-sur", "cl-austral", "cl-completo"]
+        cl_regions = [r for r in regions if r["countryCode"] == "CL"]
+        self.assertEqual([r["id"] for r in cl_regions], expected_cl_ids)
+        self.assertTrue(all(r.get("enabled") is True for r in cl_regions))
+        self.assertTrue(all(bool(r.get("subtitle")) for r in cl_regions))
+
+        by_id = {r["id"]: r for r in cl_regions}
+        self.assertTrue(by_id["cl-completo"].get("isCountryPack") is True)
+        self.assertEqual(by_id["cl-centro"]["includes"], ["cl-rm"])
+        self.assertEqual(
+            by_id["cl-completo"]["includes"],
+            ["cl-rm", "cl-norte", "cl-centro", "cl-sur", "cl-austral"],
+        )
+        # Positive latitudinal overlap between neighboring macrozones
+        self.assertGreater(by_id["cl-centro"]["bbox"]["maxLat"], by_id["cl-norte"]["bbox"]["minLat"])
+        self.assertGreater(by_id["cl-sur"]["bbox"]["maxLat"], by_id["cl-centro"]["bbox"]["minLat"])
+        self.assertGreater(by_id["cl-austral"]["bbox"]["maxLat"], by_id["cl-sur"]["bbox"]["minLat"])
+
         latam_examples = [r for r in regions if r["countryCode"] != "CL"]
-        self.assertEqual(len(chile_individual), 16)
-        self.assertTrue(all(r.get("enabled") is True for r in chile_individual))
-        self.assertEqual(len(country_packs), 1)
-        self.assertEqual(country_packs[0]["id"], "cl-completo")
-        self.assertTrue(country_packs[0].get("enabled") is True)
         self.assertEqual(len(latam_examples), 5)
         self.assertTrue(all(r.get("enabled") is False for r in latam_examples))
 

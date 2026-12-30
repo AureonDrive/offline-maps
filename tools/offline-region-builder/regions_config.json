@@ -2,225 +2,113 @@
   "defaultBaseUrl": "https://github.com/AureonDrive/offline-maps/releases/download/offline-maps-v1",
   "regions": [
     {
-      "id": "cl-arica-parinacota",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Arica y Parinacota",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -19.25,
-        "maxLat": -17.48,
-        "minLon": -70.50,
-        "maxLon": -68.90
-      }
-    },
-    {
-      "id": "cl-tarapaca",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Tarapacá",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -21.65,
-        "maxLat": -18.90,
-        "minLon": -70.35,
-        "maxLon": -68.40
-      }
-    },
-    {
-      "id": "cl-antofagasta",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Antofagasta",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -26.15,
-        "maxLat": -20.90,
-        "minLon": -70.80,
-        "maxLon": -66.95
-      }
-    },
-    {
-      "id": "cl-atacama",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Atacama",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -29.60,
-        "maxLat": -25.25,
-        "minLon": -71.65,
-        "maxLon": -68.20
-      }
-    },
-    {
-      "id": "cl-coquimbo",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Coquimbo",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -32.28,
-        "maxLat": -29.02,
-        "minLon": -71.75,
-        "maxLon": -69.80
-      }
-    },
-    {
-      "id": "cl-valparaiso",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Valparaíso",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -33.92,
-        "maxLat": -32.02,
-        "minLon": -71.95,
-        "maxLon": -69.98
-      }
-    },
-    {
       "id": "cl-rm",
       "countryCode": "CL",
       "countryName": "Chile",
       "name": "Región Metropolitana",
+      "subtitle": "Solo Gran Santiago · Liviano (ya incluida en Chile Centro)",
       "enabled": true,
+      "includes": [],
       "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
+      "coreBbox": {
+        "minLat": -33.95,
+        "maxLat": -33.00,
+        "minLon": -71.40,
+        "maxLon": -69.85
+      },
       "bbox": {
-        "minLat": -34.29,
-        "maxLat": -32.92,
+        "minLat": -34.25,
+        "maxLat": -32.90,
         "minLon": -71.75,
         "maxLon": -69.75
       }
     },
     {
-      "id": "cl-ohiggins",
+      "id": "cl-norte",
       "countryCode": "CL",
       "countryName": "Chile",
-      "name": "O'Higgins",
+      "name": "Chile Norte",
+      "subtitle": "Arica y Parinacota · Tarapacá · Antofagasta · Atacama · Coquimbo",
       "enabled": true,
+      "includes": [],
       "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
+      "coreBbox": {
+        "minLat": -32.20,
+        "maxLat": -17.48,
+        "minLon": -71.80,
+        "maxLon": -66.95
+      },
       "bbox": {
-        "minLat": -35.05,
-        "maxLat": -33.80,
-        "minLon": -72.10,
-        "maxLon": -70.00
+        "minLat": -32.55,
+        "maxLat": -17.48,
+        "minLon": -71.80,
+        "maxLon": -66.95
       }
     },
     {
-      "id": "cl-maule",
+      "id": "cl-centro",
       "countryCode": "CL",
       "countryName": "Chile",
-      "name": "Maule",
+      "name": "Chile Centro",
+      "subtitle": "Valparaíso · Región Metropolitana · O'Higgins · Maule",
       "enabled": true,
+      "includes": [
+        "cl-rm"
+      ],
       "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
+      "coreBbox": {
+        "minLat": -36.20,
+        "maxLat": -32.20,
+        "minLon": -72.85,
+        "maxLon": -69.75
+      },
       "bbox": {
         "minLat": -36.55,
-        "maxLat": -34.68,
+        "maxLat": -31.88,
         "minLon": -72.85,
-        "maxLon": -70.30
+        "maxLon": -69.75
       }
     },
     {
-      "id": "cl-nuble",
+      "id": "cl-sur",
       "countryCode": "CL",
       "countryName": "Chile",
-      "name": "Ñuble",
+      "name": "Chile Sur",
+      "subtitle": "Ñuble · Biobío · La Araucanía · Los Ríos · Los Lagos",
       "enabled": true,
+      "includes": [],
       "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
+      "coreBbox": {
+        "minLat": -43.80,
+        "maxLat": -36.20,
+        "minLon": -74.95,
+        "maxLon": -70.85
+      },
       "bbox": {
-        "minLat": -37.25,
-        "maxLat": -36.00,
-        "minLon": -72.95,
-        "maxLon": -71.00
-      }
-    },
-    {
-      "id": "cl-biobio",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Biobío",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -38.50,
-        "maxLat": -36.40,
-        "minLon": -73.70,
-        "maxLon": -70.95
-      }
-    },
-    {
-      "id": "cl-araucania",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "La Araucanía",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -39.65,
-        "maxLat": -37.55,
-        "minLon": -73.55,
+        "minLat": -44.15,
+        "maxLat": -35.85,
+        "minLon": -74.95,
         "maxLon": -70.85
       }
     },
     {
-      "id": "cl-los-rios",
+      "id": "cl-austral",
       "countryCode": "CL",
       "countryName": "Chile",
-      "name": "Los Ríos",
+      "name": "Chile Austral",
+      "subtitle": "Aysén · Magallanes",
       "enabled": true,
+      "includes": [],
       "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -40.70,
-        "maxLat": -39.25,
-        "minLon": -73.85,
-        "maxLon": -71.55
-      }
-    },
-    {
-      "id": "cl-los-lagos",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Los Lagos",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -44.08,
-        "maxLat": -40.22,
-        "minLon": -74.95,
-        "maxLon": -71.50
-      }
-    },
-    {
-      "id": "cl-aysen",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Aysén",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
-      "bbox": {
-        "minLat": -49.25,
-        "maxLat": -43.65,
+      "coreBbox": {
+        "minLat": -56.00,
+        "maxLat": -43.80,
         "minLon": -75.70,
-        "maxLon": -71.05
-      }
-    },
-    {
-      "id": "cl-magallanes",
-      "countryCode": "CL",
-      "countryName": "Chile",
-      "name": "Magallanes",
-      "enabled": true,
-      "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
+        "maxLon": -66.40
+      },
       "bbox": {
         "minLat": -56.00,
-        "maxLat": -48.60,
+        "maxLat": -43.45,
         "minLon": -75.70,
         "maxLon": -66.40
       }
@@ -230,9 +118,23 @@
       "countryCode": "CL",
       "countryName": "Chile",
       "name": "Chile Completo",
+      "subtitle": "Las 16 regiones de Chile (Arica a Magallanes)",
       "enabled": true,
       "isCountryPack": true,
+      "includes": [
+        "cl-rm",
+        "cl-norte",
+        "cl-centro",
+        "cl-sur",
+        "cl-austral"
+      ],
       "osmSourceUrl": "https://download.geofabrik.de/south-america/chile-latest.osm.pbf",
+      "coreBbox": {
+        "minLat": -56.00,
+        "maxLat": -17.48,
+        "minLon": -75.70,
+        "maxLon": -66.40
+      },
       "bbox": {
         "minLat": -56.00,
         "maxLat": -17.48,

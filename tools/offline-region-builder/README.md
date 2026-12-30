@@ -18,11 +18,11 @@ Herramienta independiente fuera del módulo Android (`tools/offline-region-build
    ```
 3. CLI oficial `pmtiles` en el `PATH` ([go-pmtiles releases](https://github.com/protomaps/go-pmtiles/releases)).
 
-### Ejemplo (`cl-araucania` o `cl-biobio`)
-El archivo `regions_config.json` incluye las **16 regiones oficiales de Chile** (de norte a sur) más el paquete **`cl-completo`** (`isCountryPack: true`), además de 5 ejemplos opcionales de Latinoamérica (`enabled: false`).
+### Ejemplo (`cl-sur` o `cl-centro`)
+El archivo `regions_config.json` incluye los **6 paquetes jerárquicos de Chile** (`cl-rm`, `cl-norte`, `cl-centro`, `cl-sur`, `cl-austral` y `cl-completo` con `isCountryPack: true`), además de 5 ejemplos opcionales de Latinoamérica (`enabled: false`).
 ```bash
 python tools/offline-region-builder/build_region_pack.py \
-  --region cl-araucania \
+  --region cl-sur \
   --pmtiles-source /ruta/al/chile.pmtiles \
   --osm-input /ruta/al/chile-latest.osm.pbf \
   --base-url https://tu-dominio-publico.example/offline \
@@ -41,6 +41,7 @@ Copia `tools/offline-region-builder/github-actions-template.yml` a `.github/work
 - **GitHub Releases (`publish_target: github-releases`):**
   - Gratis, sin configurar cuentas externas.
   - Publica los archivos en `https://github.com/<usuario>/<repo>/releases/download/<release_tag>/catalog.json`.
+  - **Migración de estructura (`rebuild_catalog = true`):** al reemplazar IDs antiguos (p. ej. 16 regiones → 6 macrozonas), ejecuta el workflow con `region_filter = all` y `rebuild_catalog = true` para regenerar `catalog.json` desde cero solo con los paquetes construidos en esa ejecución. Los archivos `.pmtiles`/`.aroute` antiguos dejan de aparecer en la app al reemplazarse `catalog.json` y pueden borrarse manualmente del release para ahorrar espacio.
 - **Cloudflare R2 (`publish_target: cloudflare-r2`):**
   - Capa gratuita de `10 GB` sin cobro por tráfico de salida (*egress*).
   - **Importante:** configura por separado los *secrets* del repositorio:
@@ -57,6 +58,9 @@ Edita únicamente `tools/offline-region-builder/regions_config.json` añadiendo 
 - `countryCode`, `countryName`, `name`, `enabled`.
 - `osmSourceUrl`: URL HTTPS del `.osm.pbf` correspondiente (ej. Geofabrik).
 - `bbox`: `minLat`, `maxLat`, `minLon`, `maxLon`.
+- *(Opcional)* `subtitle`: descripción breve visible bajo el nombre (p. ej. regiones incluidas).
+- *(Opcional)* `includes`: lista de IDs de paquetes menores cubiertos por este paquete (validada sin ciclos ni auto-referencia).
+- *(Opcional)* `coreBbox`: núcleo geográfico contenido en `bbox` (`minLat`, `maxLat`, `minLon`, `maxLon`), emitido en `catalog.json` como arreglo `[minLon, minLat, maxLon, maxLat]`.
 
 No es necesario recompilar el launcher.
 

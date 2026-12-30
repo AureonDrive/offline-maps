@@ -1186,6 +1186,26 @@ def build_catalog_entry(
         "pmtilesSizeBytes": pmtiles_path.stat().st_size,
         "pmtilesSha256": sha256_file_streaming(pmtiles_path),
     }
+    subtitle = region.get("subtitle")
+    if isinstance(subtitle, str) and subtitle.strip():
+        entry["subtitle"] = subtitle.strip()
+    raw_includes = region.get("includes")
+    if isinstance(raw_includes, list) and raw_includes:
+        deduped_includes: List[str] = []
+        seen_inc: Set[str] = set()
+        for inc in raw_includes:
+            if isinstance(inc, str):
+                inc_id = inc.strip()
+                if inc_id and inc_id != region["id"] and inc_id not in seen_inc:
+                    seen_inc.add(inc_id)
+                    deduped_includes.append(inc_id)
+        if deduped_includes:
+            entry["includes"] = deduped_includes
+    raw_core = region.get("coreBbox")
+    if raw_core is not None:
+        c_min_lat, c_max_lat, c_min_lon, c_max_lon = validate_bbox(raw_core)
+        # Standard [minLon, minLat, maxLon, maxLat] order matching MapLibreOfflineCatalogPolicy.kt
+        entry["coreBbox"] = [c_min_lon, c_min_lat, c_max_lon, c_max_lat]
     if aroute_path is not None and aroute_path.is_file():
         entry["arouteUrl"] = f"{base_url}/{region['id']}.aroute"
         entry["arouteSizeBytes"] = aroute_path.stat().st_size
@@ -1224,11 +1244,31 @@ def write_catalog_json(
     return catalog
 
 
+def _detect_includes_cycle(includes_map: Dict[str, List[str]]) -> None:
+    # 0 = unvisited, 1 = visiting, 2 = visited
+    state: Dict[str, int] = {}
+
+    def dfs(node: str) -> None:
+        state[node] = 1
+        for child in includes_map.get(node, []):
+            st = state.get(child, 0)
+            if st == 1:
+                raise ValueError(f"Cycle detected in 'includes' involving {node} -> {child}")
+            if st == 0:
+                dfs(child)
+        state[node] = 2
+
+    for rid in includes_map:
+        if state.get(rid, 0) == 0:
+            dfs(rid)
+
+
 def load_config(config_path: Path) -> Dict:
     data = json.loads(config_path.read_text(encoding="utf-8"))
     if "regions" not in data or not isinstance(data["regions"], list):
         raise ValueError("regions_config.json must contain a 'regions' list")
     seen_ids: Set[str] = set()
+    includes_map: Dict[str, List[str]] = {}
     for reg in data["regions"]:
         rid = reg.get("id", "")
         if not isinstance(rid, str) or not is_safe_region_id(rid):
@@ -1236,10 +1276,56 @@ def load_config(config_path: Path) -> Dict:
         if rid in seen_ids:
             raise ValueError(f"Duplicate region id: {rid}")
         seen_ids.add(rid)
-        validate_bbox(reg["bbox"])
+        b_min_lat, b_max_lat, b_min_lon, b_max_lon = validate_bbox(reg["bbox"])
         osm_url = reg.get("osmSourceUrl", "")
         if osm_url and not str(osm_url).startswith("https://"):
             raise ValueError(f"osmSourceUrl must start with https:// for region {rid}")
+
+        if "subtitle" in reg and reg["subtitle"] is not None:
+            if not isinstance(reg["subtitle"], str):
+                raise ValueError(f"subtitle must be a string for region {rid}")
+            reg["subtitle"] = reg["subtitle"].strip()
+        else:
+            reg["subtitle"] = ""
+
+        if "coreBbox" in reg and reg["coreBbox"] is not None:
+            c_min_lat, c_max_lat, c_min_lon, c_max_lon = validate_bbox(reg["coreBbox"])
+            if (
+                c_min_lat < b_min_lat
+                or c_max_lat > b_max_lat
+                or c_min_lon < b_min_lon
+                or c_max_lon > b_max_lon
+            ):
+                raise ValueError(f"coreBbox must be contained within bbox for region {rid}")
+        else:
+            reg.setdefault("coreBbox", None)
+
+        if "includes" in reg and reg["includes"] is not None:
+            raw_inc = reg["includes"]
+            if not isinstance(raw_inc, list):
+                raise ValueError(f"includes must be a list for region {rid}")
+            seen_inc: Set[str] = set()
+            clean_inc: List[str] = []
+            for inc in raw_inc:
+                if not isinstance(inc, str) or not is_safe_region_id(inc):
+                    raise ValueError(f"Invalid include id {inc!r} in region {rid}")
+                if inc == rid:
+                    raise ValueError(f"Region {rid} cannot include itself")
+                if inc in seen_inc:
+                    raise ValueError(f"Duplicate include id {inc!r} in region {rid}")
+                seen_inc.add(inc)
+                clean_inc.append(inc)
+            reg["includes"] = clean_inc
+            includes_map[rid] = clean_inc
+        else:
+            reg["includes"] = []
+            includes_map[rid] = []
+
+    for rid, inc_list in includes_map.items():
+        for inc in inc_list:
+            if inc not in seen_ids:
+                raise ValueError(f"Unknown include id {inc!r} referenced by region {rid}")
+    _detect_includes_cycle(includes_map)
     return data
 
 
