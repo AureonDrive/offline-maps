@@ -55,6 +55,32 @@ SYNTHETIC_OSM = """<?xml version="1.0" encoding="UTF-8"?>
 
 TEST_BBOX = (-37.82, -37.79, -72.71, -72.68)
 
+SANTIAGO_SYNTHETIC_OSM = """<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6">
+  <node id="1" lat="-33.4450" lon="-70.6600" />
+  <node id="2" lat="-33.4450" lon="-70.6550" />
+  <node id="3" lat="-33.4500" lon="-70.6550" />
+  <node id="4" lat="-33.4510" lon="-70.6540" />
+  <way id="201">
+    <nd ref="1" /><nd ref="2" />
+    <tag k="highway" v="primary" />
+    <tag k="name" v="Av. Alameda" />
+    <tag k="maxspeed" v="50" />
+  </way>
+  <way id="202">
+    <nd ref="2" /><nd ref="3" />
+    <tag k="highway" v="secondary" />
+    <tag k="name" v="Paseo Ahumada" />
+    <tag k="oneway" v="yes" />
+  </way>
+  <way id="203">
+    <nd ref="3" /><nd ref="4" />
+    <tag k="highway" v="tertiary" />
+    <tag k="name" v="Calle Bandera" />
+  </way>
+</osm>
+"""
+
 
 class BuildRegionPackTest(unittest.TestCase):
     def test_build_aroute_v2_from_xml_and_byte_level_parity(self):
@@ -194,6 +220,8 @@ class BuildRegionPackTest(unittest.TestCase):
             out_dir.mkdir()
             osm_file = tmp_dir / "angol.osm"
             osm_file.write_text(SYNTHETIC_OSM, encoding="utf-8")
+            centro_osm_file = tmp_dir / "santiago.osm"
+            centro_osm_file.write_text(SANTIAGO_SYNTHETIC_OSM, encoding="utf-8")
 
             rc = brp.main(
                 [
@@ -229,7 +257,7 @@ class BuildRegionPackTest(unittest.TestCase):
                     "--region", "cl-centro",
                     "--out-dir", str(out_dir),
                     "--base-url", "https://cdn.example.org/maps/",
-                    "--osm-input", str(osm_file),
+                    "--osm-input", str(centro_osm_file),
                     "--skip-pmtiles",
                     "--merge-existing-catalog",
                 ]
